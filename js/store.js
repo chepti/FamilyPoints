@@ -30,6 +30,8 @@ const Store = (() => {
       completions: [],
       brushes: [], // צחצוח שיניים: {id, memberId, day, slot: 'm'|'e', ts}
       prizes: [], // פרסי צחצוח שנמסרו: {id: memberId_pN, memberId, n, ts}
+      brushadjs: [], // התאמות הורים לנקודות צחצוח: {id, memberId, delta (+/-), reason, day, ts}
+      extras: [], // פרסים נוספים שאינם מצחצוח (דמי חנוכה וכו'), כל אחד רשומה: {id, memberId, reason, ts, given: 0|ts}
       settings: defaultSettings(),
       // מצב סנכרון: on = מחוברים לשרת, rev = הגרסה האחרונה שקיבלנו,
       // dirty = רשומות ששונו כאן ועוד לא נשלחו
@@ -81,7 +83,7 @@ const Store = (() => {
     s.dirty[t + ':' + id] = { n: s.n, del };
   }
   // סוג רשומה לא מוכר (מגרסה חדשה יותר של האפליקציה) מתעלמים ממנו, לא מערבבים אותו ברשימה אחרת
-  const listFor = (t) => ({ member: state.members, task: state.tasks, completion: state.completions, brush: state.brushes, prize: state.prizes }[t] || null);
+  const listFor = (t) => ({ member: state.members, task: state.tasks, completion: state.completions, brush: state.brushes, prize: state.prizes, brushadj: state.brushadjs, extra: state.extras }[t] || null);
   const lookup = (t, id) => {
     if (t === 'settings') return state.settings;
     const list = listFor(t);
@@ -149,6 +151,8 @@ const Store = (() => {
     state.completions.forEach((c) => mark('completion', c.id));
     state.brushes.forEach((b) => mark('brush', b.id));
     state.prizes.forEach((p) => mark('prize', p.id));
+    state.brushadjs.forEach((a) => mark('brushadj', a.id));
+    state.extras.forEach((x) => mark('extra', x.id));
     mark('settings', 'main');
     persist(false);
   }
@@ -259,9 +263,9 @@ const Store = (() => {
   // נקודות ידניות מההורים (בונוס): רשומה רגילה שמאושרת מיד, בלי משימה מאחוריה
   function addBonus(memberId, points, reason, now = Date.now()) {
     const p = roundPts(Number(points));
-    if (!member(memberId) || !(p > 0)) return null;
+    if (!member(memberId) || !p || Math.abs(p) > 500) return null;
     const c = {
-      id: uid(), taskId: 'bonus', title: (reason || '').trim() || 'בונוס מההורים', emoji: '',
+      id: uid(), taskId: 'bonus', title: (reason || '').trim() || (p > 0 ? 'בונוס מההורים' : 'הורדת נקודות'), emoji: '',
       points: p, ts: now, members: [memberId], pointsEach: p, status: 'approved',
     };
     state.completions.push(c);
@@ -353,26 +357,116 @@ const Store = (() => {
   // מי בתוכנית הפרסים: ילדים כברירת מחדל, הורים רק אם סומנו. ההורה משנה את זה בתצוגת הצחצוח
   const brushTracked = (m) => (m.brushPrize === undefined ? m.role !== 'parent' : !!m.brushPrize);
 
-  // הפרס מחושב על כל הצחצוחים (לא רק חודש אחרון), וההורה מסמן "נמסר". אחרת פרס שהורווח מוקדם היה נעלם
-  function prizeStatus(memberId) {
-    const total = state.brushes.filter((b) => b.memberId === memberId).length;
-    const given = state.prizes.filter((p) => p.memberId === memberId).sort((a, b) => b.n - a.n);
-    const earned = Math.floor(total / PRIZE_EVERY);
-    return { total, earned, redeemed: given.length, available: Math.max(0, earned - given.length), cycle: total % PRIZE_EVERY, given };
+  /* נקודות צחצוח: נפרדות לגמרי מנקודות עבודות הבית. כל סימון בוקר/ערב = נקודה, ועוד התאמות ההורים (פלוס/מינוס) */
+  const adjsOf = (memberId) => state.brushadjs.filter((a) => a.memberId === memberId);
+  const brushPoints = (memberId) => Math.max(0,
+    state.brushes.filter((b) => b.memberId === memberId).length + adjsOf(memberId).reduce((n, a) => n + (Number(a.delta) || 0), 0));
+
+  // התאמה ידנית של ההורים: שכחו לסמן (+) או סומן בטעות (−). נקודה אחת = התאמה של 1
+  function addBrushAdj(memberId, delta, reason = '', now = Date.now()) {
+    const d = Math.round(Number(delta));
+    if (!member(memberId) || !d || Math.abs(d) > 100) return null;
+    const a = { id: uid(), memberId, delta: d, reason: String(reason || '').trim().slice(0, 40), day: periodKey('day', now), ts: now };
+    state.brushadjs.push(a);
+    mark('brushadj', a.id);
+    save();
+    return a;
+  }
+  function removeBrushAdj(id) {
+    const i = state.brushadjs.findIndex((a) => a.id === id);
+    if (i < 0) return;
+    state.brushadjs.splice(i, 1);
+    mark('brushadj', id, true);
+    save();
   }
 
-  // מזהה קבוע לפי מספר הפרס: שני הורים שמסמנים "נמסר" באותו רגע ממכשירים שונים לא יוצרים פרס כפול
-  function addPrize(memberId, now = Date.now()) {
+  const byTime = (a, b) => (a.ts - b.ts) || (a.id < b.id ? -1 : 1);
+
+  // הזכאות לפרס נספרת על כל נקודות הצחצוח (לא רק על החודש המוצג), וההורה מסמן "נמסר". אחרת פרס שהורווח מוקדם היה נעלם
+  function prizeStatus(memberId) {
+    const total = brushPoints(memberId);
+    const given = state.prizes.filter((p) => p.memberId === memberId).sort((a, b) => b.n - a.n);
+    const earned = Math.floor(total / PRIZE_EVERY);
+    const extras = state.extras.filter((x) => x.memberId === memberId).sort(byTime);
+    return {
+      total, earned, redeemed: given.length, available: Math.max(0, earned - given.length), cycle: total % PRIZE_EVERY, given,
+      extraWaiting: extras.filter((x) => !x.given), extraGiven: extras.filter((x) => x.given),
+    };
+  }
+
+  // מה מחכה למסירה לבן משפחה: פרסי צחצוח (רק למי שבתוכנית) + פרסים נוספים (לכל אחד)
+  function reserved(memberId) {
+    const m = member(memberId);
     const st = prizeStatus(memberId);
-    if (!member(memberId) || st.available < 1) return null;
-    const n = st.redeemed + 1;
-    const id = `${memberId}_p${n}`;
-    if (state.prizes.some((p) => p.id === id)) return null;
-    const p = { id, memberId, n, ts: now };
-    state.prizes.push(p);
-    mark('prize', id);
+    const brush = m && brushTracked(m) ? st.available : 0;
+    return { brush, extras: st.extraWaiting, total: brush + st.extraWaiting.length, status: st };
+  }
+
+  // פרסים נוספים (דמי חנוכה, יום הולדת...): לא נספרים בלוח הצחצוח. כל פרס הוא רשומה נפרדת
+  function addExtraPrizes(memberId, count, reason = '', now = Date.now()) {
+    const n = Math.round(Number(count));
+    if (!member(memberId) || !(n >= 1) || n > 50) return [];
+    const why = String(reason || '').trim().slice(0, 40) || 'פרס נוסף';
+    const ids = [];
+    for (let i = 0; i < n; i++) {
+      const x = { id: uid(), memberId, reason: why, ts: now, given: 0 };
+      state.extras.push(x);
+      mark('extra', x.id);
+      ids.push(x.id);
+    }
     save();
-    return p;
+    return ids;
+  }
+  function removeExtraPrize(id) {
+    const i = state.extras.findIndex((x) => x.id === id);
+    if (i < 0) return;
+    state.extras.splice(i, 1);
+    mark('extra', id, true);
+    save();
+  }
+
+  // מסירה: כמה פרסי צחצוח (לפי הסדר) + פרסים נוספים מסוימים. מסומנת בבת אחת, ומחזירה "אצווה" לביטול.
+  // מזהי פרסי הצחצוח קבועים (memberId_pN) והפרסים הנוספים נבחרים מהישן לחדש, אז שני הורים שמוסרים במקביל לא יוצרים כפל
+  function giveReserved(memberId, nBrush, extraIds = [], now = Date.now()) {
+    if (!member(memberId)) return null;
+    const st = prizeStatus(memberId);
+    const nb = Math.max(0, Math.min(Math.round(Number(nBrush) || 0), reserved(memberId).brush));
+    const ex = extraIds.filter((id) => st.extraWaiting.some((x) => x.id === id));
+    if (nb + ex.length === 0) return null;
+    const prizeIds = [];
+    for (let i = 1; i <= nb; i++) {
+      const n = st.redeemed + i;
+      const id = `${memberId}_p${n}`;
+      if (state.prizes.some((p) => p.id === id)) continue;
+      state.prizes.push({ id, memberId, n, ts: now });
+      mark('prize', id);
+      prizeIds.push(id);
+    }
+    for (const id of ex) {
+      const x = state.extras.find((y) => y.id === id);
+      x.given = now;
+      mark('extra', id);
+    }
+    save();
+    return { memberId, prizeIds, extraIds: ex, count: prizeIds.length + ex.length };
+  }
+  function undoGive(batch) {
+    if (!batch) return;
+    for (const id of batch.prizeIds) {
+      const i = state.prizes.findIndex((p) => p.id === id);
+      if (i >= 0) { state.prizes.splice(i, 1); mark('prize', id, true); }
+    }
+    for (const id of batch.extraIds) {
+      const x = state.extras.find((y) => y.id === id);
+      if (x && x.given) { x.given = 0; mark('extra', id); }
+    }
+    save();
+  }
+
+  // מסירה של פרס צחצוח אחד (תאימות לאחור)
+  function addPrize(memberId, now = Date.now()) {
+    const b = giveReserved(memberId, 1, [], now);
+    return b ? state.prizes.find((p) => p.id === b.prizeIds[0]) || null : null;
   }
 
   function removePrize(id) {
@@ -411,7 +505,7 @@ const Store = (() => {
         !Array.isArray(parsed.completions)) {
       throw new Error('הקובץ לא נראה כמו גיבוי של האפליקציה');
     }
-    const old = { member: state.members, task: state.tasks, completion: state.completions, brush: state.brushes, prize: state.prizes };
+    const old = { member: state.members, task: state.tasks, completion: state.completions, brush: state.brushes, prize: state.prizes, brushadj: state.brushadjs, extra: state.extras };
     const sync = state.sync;
     const next = Object.assign(defaults(), parsed, {
       settings: Object.assign(defaultSettings(), parsed.settings || {}),
@@ -438,6 +532,8 @@ const Store = (() => {
       tomb('completion', state.completions);
       tomb('brush', state.brushes);
       tomb('prize', state.prizes);
+      tomb('brushadj', state.brushadjs);
+      tomb('extra', state.extras);
     }
     state = defaults();
     state.sync = sync;
@@ -454,7 +550,8 @@ const Store = (() => {
     upsertMember, deleteMember, upsertTask, deleteTask,
     addSampleTasks, setSettings, finishOnboarding,
     exportJSON, importJSON, reset,
-    isBrushed, setBrush, brushTracked, prizeStatus, addPrize, removePrize, PRIZE_EVERY,
+    isBrushed, setBrush, brushTracked, brushPoints, prizeStatus, reserved, addPrize, removePrize, PRIZE_EVERY,
+    addBrushAdj, removeBrushAdj, addExtraPrizes, removeExtraPrize, giveReserved, undoGive,
     // סנכרון
     hasDirty, pendingCount, collectDirty, applySync, syncOn, markAllDirty, replaceFromRemote,
   };

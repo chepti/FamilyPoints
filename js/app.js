@@ -74,16 +74,40 @@
     filter: 'all',
     showDone: false,
     adminTab: 'approvals',
-    unlocked: ss.get('familypoints.unlocked') === '1',
+    get unlocked() { return isUnlocked(); }, // מצב הורה: רק עם קוד, ונועל אחרי 5 דקות בלי פעילות
     edit: false, // מצב עריכה בעמוד המשימות (הורים בלבד)
     filterChosen: false, // האם בחרו מסנן ידנית (עד אז, ביום שישי נפתח ממוקד ב"ערב שבת")
   };
   const isFriday = () => new Date().getDay() === 5;
 
   /* ---------- מצב הורה ---------- */
-  // בלי קוד הורים מוגדר אין הגנה (כמו אזור ההורים). עם קוד: צריך להזין אותו פעם אחת בכל ביקור.
-  const canAdmin = () => !S.state.settings.pin || ui.unlocked;
-  function unlock() { ui.unlocked = true; ss.set('familypoints.unlocked', '1'); }
+  // מצב הורה סגור כברירת מחדל: תמיד צריך קוד. אם עוד לא הוגדר קוד, ההורים מגדירים אחד בכניסה הראשונה.
+  // הכניסה תקפה 5 דקות מהפעולה האחרונה (כל נגיעה מאריכה), ואפשר לנעול מיד מהכפתור שבכותרת.
+  const IDLE_MS = 5 * 60 * 1000;
+  let unlockedAt = Number(ss.get('familypoints.unlockedAt')) || 0;
+  try { ss.set('familypoints.unlocked', ''); } catch (e) { /* ignore */ } // מפתח ישן: היה נשאר פתוח כל הביקור
+  function isUnlocked() { return !!S.state.settings.pin && unlockedAt > 0 && Date.now() - unlockedAt < IDLE_MS; }
+  const canAdmin = () => isUnlocked();
+  function unlock() { unlockedAt = Date.now(); ss.set('familypoints.unlockedAt', String(unlockedAt)); }
+  function lock(msg) {
+    const was = unlockedAt > 0;
+    unlockedAt = 0; ss.set('familypoints.unlockedAt', '');
+    ui.edit = false;
+    // סוגרים חלוניות פתוחות של הורים, כדי שלא יישארו על המסך אחרי הנעילה
+    document.querySelectorAll('.overlay').forEach((o) => o.remove());
+    sheetStack.length = 0;
+    if (was && msg) toast(msg);
+    render();
+  }
+  const touchParent = () => { if (isUnlocked()) { unlockedAt = Date.now(); ss.set('familypoints.unlockedAt', String(unlockedAt)); } };
+  document.addEventListener('pointerdown', touchParent, true);
+  document.addEventListener('keydown', touchParent, true);
+  let wasUnlocked = isUnlocked();
+  setInterval(() => {
+    const now = isUnlocked();
+    if (wasUnlocked && !now) lock('מצב הורה ננעל (חוסר פעילות)');
+    wasUnlocked = now;
+  }, 5000);
   // שדה שם משתמש נסתר קבוע, כדי שהדפדפן לא יערבב את הקוד עם סיסמאות אחרות של chepti.com
   const hiddenUser = () => h('input', {
     type: 'text', name: 'username', autocomplete: 'username', value: 'familypoints', readonly: true, tabindex: '-1', style: { display: 'none' },
@@ -91,6 +115,7 @@
 
   function requireParent(then) {
     if (canAdmin()) { then(); return; }
+    if (!S.state.settings.pin) { openPinSetup(then); return; }
     const input = h('input', {
       type: 'password', inputmode: 'numeric', autocomplete: 'current-password', maxlength: '8',
       placeholder: '••••', 'aria-label': 'קוד הורים', class: 'pin-input',
@@ -98,7 +123,7 @@
     const sh = sheet('קוד הורים', h('form', {
       onsubmit: (e) => {
         e.preventDefault();
-        if (input.value === S.state.settings.pin) { unlock(); sh.close(); then(); }
+        if (input.value === S.state.settings.pin) { unlock(); wasUnlocked = true; sh.close(); then(); }
         else { toast('קוד שגוי'); input.value = ''; input.focus(); }
       },
     },
@@ -107,6 +132,31 @@
       h('button', { class: 'btn', type: 'button', onclick: () => sh.close() }, 'ביטול'),
       h('button', { class: 'btn primary', type: 'submit' }, 'כניסה'))));
     setTimeout(() => input.focus(), 60);
+  }
+
+  // טופס הגדרה/החלפה של קוד: קוד חדש + אישור
+  function pinForm(onDone, label) {
+    const a = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '8', placeholder: 'קוד חדש (4 עד 8 ספרות)', 'aria-label': 'קוד חדש', class: 'pin-input' });
+    const b = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '8', placeholder: 'שוב את הקוד', 'aria-label': 'אישור הקוד', class: 'pin-input' });
+    const form = h('form', {
+      class: 'pin-form',
+      onsubmit: (e) => {
+        e.preventDefault();
+        if (!/^\d{4,8}$/.test(a.value)) { toast('הקוד צריך להיות 4 עד 8 ספרות'); a.focus(); return; }
+        if (a.value !== b.value) { toast('שני הקודים לא זהים'); b.value = ''; b.focus(); return; }
+        S.setSettings({ pin: a.value });
+        unlock(); wasUnlocked = true;
+        toast('קוד ההורים נשמר');
+        onDone();
+      },
+    }, hiddenUser(), a, b, h('button', { class: 'btn primary', type: 'submit' }, label));
+    return { form, first: a };
+  }
+  function openPinSetup(then) {
+    const f = pinForm(() => { sh.close(); then(); }, 'שמירת קוד');
+    const sh = sheet('הגדרת קוד הורים', h('div', null,
+      h('p', { class: 'bp-day-note' }, 'עוד לא הוגדר קוד הורים. בלי קוד, כל מי שמחזיק את המכשיר יכול לשנות נקודות ופרסים. בחרו קוד שהילדים לא מכירים.'), f.form));
+    setTimeout(() => f.first.focus(), 60);
   }
 
   const fmt = (n) => String(S.roundPts(n));
@@ -268,7 +318,7 @@
   }
 
   const SYNC_LABEL = { ok: 'מסונכרן', connecting: 'מתחבר…', offline: 'אין חיבור', auth: 'קוד שגוי' };
-  const BrushParents = BrushReport.create({ h, S, avatar, icon, toast, askConfirm, render: () => render() });
+  const BrushParents = BrushReport.create({ h, S, avatar, icon, toast, askConfirm, sheet, render: () => render() });
   const Brush = BrushScreen.create({ h, S, avatar, icon, toast, burst, render: () => render(), me: () => ui.me, progress: (id) => BrushParents.progress(id) });
   const SYNC_TEXT = {
     ok: 'מחוברים. שינויים מופיעים בכל המכשירים תוך כמה שניות.',
@@ -301,6 +351,7 @@
         h('a', { class: 'brand', href: '#/' }, icon('star', 22, true), 'נקודות משפחה'),
         h('div', { class: 'top-left' },
           syncChip(),
+          ui.unlocked && h('button', { class: 'lock-chip', type: 'button', title: 'נעילת מצב הורה', onclick: () => lock('מצב הורה ננעל') }, icon('lock', 14), 'מצב הורה · נעילה'),
           h('button', { class: 'me-btn' + (me ? '' : ' unset'), type: 'button', onclick: pickMe },
             me ? [avatar(me, 30), me.name] : 'מי אני?'))),
       !S.persistent && h('div', { class: 'warn' }, 'הדפדפן חוסם שמירה של נתונים (גלישה בסתר?). שינויים יימחקו ברענון.'),
@@ -430,11 +481,11 @@
       h('div', { class: 'home-side' },
         h('div', { class: 'hero', html: Art.hero() }),
         h('div', { class: 'summary' },
-          h('div', { class: 'stat' }, h('b', null, fmt(total)), h('span', null, 'נקודות למשפחה ' + BOARDS[ui.board])),
+          h('div', { class: 'stat' }, h('b', null, fmt(total)), h('span', null, 'נקודות עבודות בית ' + BOARDS[ui.board])),
           h('div', { class: 'stat' }, h('b', null, open), h('span', null, plural(open, 'משימה פתוחה', 'משימות פתוחות'))),
           h('div', { class: 'stat' }, h('b', null, pend), h('span', null, 'מחכות לאישור')))),
       h('div', { class: 'home-main' },
-        h('div', { class: 'section-title' }, 'מי מוביל'),
+        h('div', { class: 'section-title' }, 'מי מוביל בעבודות הבית'),
         h('div', { class: 'seg', role: 'tablist' }, Object.entries(BOARDS).map(([k, label]) =>
           h('button', { type: 'button', class: ui.board === k ? 'on' : '', onclick: () => { ui.board = k; render(); } }, label))),
         rows.length
@@ -444,7 +495,7 @@
               h('span', { class: 'rank' + (r.pts > 0 && rank < 3 ? ' r' + (rank + 1) : '') }, rank + 1),
               avatar(r.m, 44),
               h('div', { class: 'info' }, h('div', { class: 'name' }, r.m.name),
-                h('div', { class: 'bar' }, h('i', { style: { width: (r.pts / max) * 100 + '%', background: r.m.color } }))),
+                h('div', { class: 'bar' }, h('i', { style: { width: Math.max(0, (r.pts / max) * 100) + '%', background: r.m.color } }))),
               h('div', { class: 'score' }, fmt(r.pts), h('small', null, 'נקודות'))));
           }))
           : empty('עוד אין בני משפחה. מוסיפים אותם במסך ההורים.')));
@@ -532,7 +583,7 @@
       h('span', { class: 'e' }, compIcon(c)),
       h('div', { class: 't' }, c.title,
         h('small', null, `${when(c.ts)}${c.members.length > 1 ? ' · ביחד עם ' + (c.members.length - 1) : ''}`)),
-      h('b', { dir: 'ltr' }, '+' + fmt(c.pointsEach)), extra);
+      h('b', { dir: 'ltr' }, (c.pointsEach > 0 ? '+' : '') + fmt(c.pointsEach)), extra);
   }
 
   function personalView(m) {
@@ -550,14 +601,15 @@
       avatar(m, 84),
       h('h1', null, m.name),
       h('div', { class: 'sub' }, `${m.role === 'parent' ? 'הורה' : 'ילד/ה'} · מקום ${rank} מתוך ${S.state.members.length} השבוע`),
+      h('div', { class: 'tiles-cap' }, 'נקודות עבודות בית'),
       h('div', { class: 'tiles' },
         h('div', { class: 'tile' }, h('b', null, fmt(S.pointsFor(m.id, 'week'))), h('span', null, 'השבוע')),
         h('div', { class: 'tile' }, h('b', null, fmt(S.pointsFor(m.id, 'month'))), h('span', null, 'החודש')),
         h('div', { class: 'tile' }, h('b', null, fmt(S.pointsFor(m.id, 'all'))), h('span', null, 'סה״כ'))),
       // רק להורה שהזין את הקוד בביקור הזה
-      ui.unlocked && h('button', { class: 'btn small bonus-btn', type: 'button', onclick: () => openBonus(m.id) }, icon('star', 16), 'הוספת נקודות'));
+      ui.unlocked && h('button', { class: 'btn small bonus-btn', type: 'button', onclick: () => openBonus(m.id) }, icon('star', 16), 'נקודות עבודות בית'));
     // ההתקדמות בצחצוח (קריאה בלבד) לכל מי שנמצא בתוכנית הפרסים
-    const brushCard = S.brushTracked(m) ? BrushParents.progress(m.id) : null;
+    const brushCard = S.brushTracked(m) || S.reserved(m.id).total > 0 ? BrushParents.progress(m.id) : null;
 
     const main = [
       h('div', { class: 'section-title' }, 'המשימות שלי', h('small', null, mine.length)),
@@ -601,7 +653,8 @@
   // הוספת נקודות ידנית לילד/ה (בונוס, מאושר מיד). קוראים לה רק אחרי requireParent / מתוך אזור ההורים
   function openBonus(preId) {
     const members = S.state.members;
-    const sel = { id: S.member(preId) ? preId : null, pts: 5, reason: '' };
+    const sel = { id: S.member(preId) ? preId : null, pts: 5, reason: '', sign: 1 };
+    const signs = h('div', { class: 'chips' });
     const chips = h('div', { class: 'chips' });
     const note = h('div', { class: 'sheet-note' });
     const pointsInput = h('input', {
@@ -612,11 +665,11 @@
     const ok = h('button', {
       class: 'btn primary', type: 'button',
       onclick: () => {
-        const c = S.addBonus(sel.id, sel.pts, sel.reason);
+        const c = S.addBonus(sel.id, sel.sign * sel.pts, sel.reason);
         if (!c) return;
         sh.close();
-        burst();
-        toast(`נוספו ${fmt(c.pointsEach)} נקודות ל${S.member(sel.id).name}`, { label: 'ביטול', fn: () => S.removeCompletion(c.id) });
+        if (sel.sign > 0) burst();
+        toast(`${sel.sign > 0 ? 'נוספו' : 'הורדו'} ${fmt(Math.abs(c.pointsEach))} נקודות ${sel.sign > 0 ? 'ל' : 'מ'}${S.member(sel.id).name}`, { label: 'ביטול', fn: () => S.removeCompletion(c.id) });
       },
     }, 'הוספה');
 
@@ -625,18 +678,24 @@
         type: 'button', class: 'chip avatar-chip' + (sel.id === m.id ? ' on' : ''),
         onclick: () => { sel.id = m.id; paint(); },
       }, avatar(m, 28), m.name)));
+      signs.replaceChildren(...[[1, 'הוספה'], [-1, 'הורדה']].map(([v, label]) => h('button', {
+        type: 'button', class: 'chip' + (sel.sign === v ? ' on' : ''), 'aria-pressed': sel.sign === v ? 'true' : 'false',
+        onclick: () => { sel.sign = v; paint(); },
+      }, label)));
+      ok.textContent = sel.sign > 0 ? 'הוספה' : 'הורדה';
       quick.replaceChildren(...[1, 5, 10, 20].map((n) => h('button', {
         type: 'button', class: 'chip' + (sel.pts === n ? ' on' : ''),
         onclick: () => { sel.pts = n; pointsInput.value = n; paint(); },
-      }, '+' + n)));
+      }, (sel.sign > 0 ? '+' : '−') + n)));
       const valid = !!sel.id && sel.pts > 0 && sel.pts <= 500;
       ok.disabled = !valid;
       note.textContent = !sel.id ? 'בחרו למי להוסיף' : !(sel.pts > 0) ? 'הכניסו מספר נקודות'
-        : `${S.member(sel.id).name} יקבל/תקבל ${fmt(sel.pts)} נקודות מיד`;
+        : sel.sign > 0 ? `${S.member(sel.id).name} יקבל/תקבל ${fmt(sel.pts)} נקודות עבודות בית מיד` : `יורדו ${fmt(sel.pts)} נקודות עבודות בית מ${S.member(sel.id).name} מיד`;
     }
 
-    const sh = sheet('הוספת נקודות', h('div', null,
+    const sh = sheet('נקודות עבודות בית', h('div', null,
       h('div', { class: 'field' }, h('label', null, 'למי?'), chips),
+      h('div', { class: 'field' }, h('label', null, 'הוספה או הורדה'), signs),
       h('div', { class: 'field' }, h('label', null, 'כמה נקודות?'),
         h('div', { class: 'stepper' },
           h('button', { type: 'button', 'aria-label': 'פחות', onclick: () => { sel.pts = Math.max(1, (Number(sel.pts) || 1) - 1); pointsInput.value = sel.pts; paint(); } }, '−'),
@@ -781,6 +840,15 @@
 
   /* ---------- ניהול (הורים) ---------- */
   function pinGate() {
+    // עוד אין קוד: הגדרה ראשונה (מי שנכנס ראשון קובע, אז ההורים עושים את זה לפני הילדים)
+    if (!S.state.settings.pin) {
+      const f = pinForm(() => render(), 'שמירת קוד והכניסה');
+      return h('div', { class: 'gate' },
+        h('div', { class: 'lock' }, icon('lock', 44)),
+        h('h2', null, 'הגדרת קוד הורים'),
+        h('p', { style: { color: 'var(--muted)' } }, 'אזור ההורים סגור בקוד. בחרו קוד שהילדים לא מכירים. הוא יהיה נדרש בכל מכשיר כדי להוסיף או להוריד נקודות ולמסור פרסים.'),
+        f.form);
+    }
     const input = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'current-password', placeholder: '••••', 'aria-label': 'קוד הורים' });
     return h('div', { class: 'gate' },
       h('div', { class: 'lock' }, icon('lock', 44)),
@@ -790,7 +858,7 @@
         onsubmit: (e) => {
           e.preventDefault();
           if (input.value === S.state.settings.pin) {
-            unlock(); render();
+            unlock(); wasUnlocked = true; render();
           } else { toast('קוד שגוי'); input.value = ''; }
         },
       }, hiddenUser(), input, h('button', { class: 'btn primary', type: 'submit' }, 'כניסה')));
@@ -904,18 +972,11 @@
           'דיווחים של ילדים מחכים לאישור'),
         h('p', null, 'כשזה כבוי הנקודות נכנסות מיד. דיווחים של הורים תמיד נכנסים מיד.')),
       h('div', { class: 'card' }, h('h3', null, 'קוד הורים'),
-        h('p', null, 'קוד קטן שמגן על אזור ההורים מילדים סקרנים. זו לא אבטחה אמיתית.'),
-        h('div', { class: 'field' }, pinInput),
-        h('div', { class: 'actions' },
-          h('button', {
-            class: 'btn primary', type: 'button',
-            onclick: () => {
-              if (!/^\d{4,8}$/.test(pinInput.value)) return toast('הקוד צריך להיות 4 עד 8 ספרות');
-              S.setSettings({ pin: pinInput.value });
-              ui.unlocked = true; ss.set('familypoints.unlocked', '1'); toast('הקוד נשמר');
-            },
-          }, 'שמירת קוד'),
-          st.pin && h('button', { class: 'btn', type: 'button', onclick: () => S.setSettings({ pin: '' }) }, 'הסרת קוד'))),
+        h('p', null, 'הקוד נדרש כדי להיכנס למצב הורה (נקודות, פרסים, עריכה). הוא נועל מעצמו אחרי 5 דקות בלי פעילות. זה מחסום לילדים סקרנים, לא אבטחה אמיתית.'),
+        h('div', { class: 'actions', style: { marginBottom: '10px' } },
+          h('button', { class: 'btn', type: 'button', onclick: () => lock('מצב הורה ננעל') }, icon('lock', 16), 'נעילה עכשיו')),
+        h('div', { class: 'label', style: { margin: '6px 0' } }, 'החלפת קוד'),
+        pinForm(() => {}, 'החלפת קוד').form),
       syncCard,
       h('div', { class: 'card' }, h('h3', null, 'גיבוי'),
         h('p', null, Sync.enabled
@@ -933,7 +994,7 @@
           onclick: async () => {
             if (await askConfirm(Sync.enabled ? 'למחוק הכל אצל כל המשפחה ולהתחיל מחדש?' : 'למחוק הכל ולהתחיל מחדש?', 'כן, למחוק הכל') &&
                 await askConfirm('באמת באמת? אי אפשר לבטל.', 'מחק')) {
-              S.reset(); setMe(null); ui.unlocked = false; ss.set('familypoints.unlocked', '');
+              S.reset(); setMe(null); lock();
               location.hash = '#/';
             }
           },
@@ -942,18 +1003,18 @@
   }
 
   function adminView() {
-    if (S.state.settings.pin && !ui.unlocked) return pinGate();
+    if (!ui.unlocked) return pinGate();
     const pend = S.pending().length;
-    const tabs = [['approvals', 'אישורים'], ['brush', 'צחצוח'], ['tasks', 'משימות'], ['family', 'משפחה'], ['settings', 'הגדרות']];
+    const tabs = [['approvals', 'אישורים'], ['brush', 'צחצוח'], ['prizes', 'פרסים'], ['tasks', 'משימות'], ['family', 'משפחה'], ['settings', 'הגדרות']];
     const prizes = BrushParents.waiting();
-    const content = { approvals: approvalsTab, brush: BrushParents.view, tasks: tasksTab, family: familyTab, settings: settingsTab }[ui.adminTab]();
+    const content = { approvals: approvalsTab, brush: BrushParents.view, prizes: BrushParents.prizesView, tasks: tasksTab, family: familyTab, settings: settingsTab }[ui.adminTab]();
     return [
       h('div', { class: 'section-title' }, 'אזור ההורים'),
       h('div', { class: 'tabs', role: 'tablist' }, tabs.map(([k, label]) =>
         h('button', { type: 'button', class: ui.adminTab === k ? 'on' : '', onclick: () => { ui.adminTab = k; render(); } },
           label,
           k === 'approvals' && pend > 0 && h('i', { class: 'badge' }, pend),
-          k === 'brush' && prizes > 0 && h('i', { class: 'badge gift', title: 'פרסים שמחכים' }, prizes)))),
+          k === 'prizes' && prizes > 0 && h('i', { class: 'badge gift', title: 'פרסים שמחכים למסירה' }, prizes)))),
       h('div', { class: 'admin-grid' }, content),
     ];
   }
