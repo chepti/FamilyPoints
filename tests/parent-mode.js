@@ -58,13 +58,13 @@ function seed(pin = '') {
   console.log('PASS 2  manual lock, wrong code rejected, right code unlocks');
 
   // ========== 3. נעילה אוטומטית אחרי חוסר פעילות (שעון מדומה), פעילות מאריכה ==========
-  await p.clock.fastForward('04:00'); await p.waitForTimeout(100);
-  await p.mouse.click(200, 400);                                    // פעילות: מאריכה
-  await p.clock.fastForward('04:00'); await p.waitForTimeout(100);
-  assert.ok(await p.locator('.tabs').count(), 'still unlocked: activity extended the session');
-  await p.clock.fastForward('06:00'); await p.waitForSelector('.gate input[type=password]', { timeout: 8000 });
+  await p.clock.fastForward('01:30'); await p.waitForTimeout(100);
+  await p.locator('.tabs button').first().click();                  // פעילות באזור ההורים: מאריכה
+  await p.clock.fastForward('01:30'); await p.waitForTimeout(100);
+  assert.ok(await p.locator('.tabs').count(), 'still unlocked: parent activity extended the session');
+  await p.clock.fastForward('02:30'); await p.waitForSelector('.gate input[type=password]', { timeout: 8000 });
   assert.match(await toast(p), /ננעל/, 'auto-lock announced');
-  console.log('PASS 3  auto-locks after 5 idle minutes; activity in between extends it');
+  console.log('PASS 3  auto-locks after 2 idle minutes; parent activity in between extends it');
 
   // ========== 4. עריכת מצב הורה מהצד של הילדים דורשת קוד ==========
   await p.goto(URL + '#/tasks'); await p.waitForSelector('.task');
@@ -73,8 +73,10 @@ function seed(pin = '') {
   assert.ok(await p.locator('.sheet').count(), 'edit mode asks for the parent code');
   await p.locator('.sheet').getByRole('button', { name: 'ביטול' }).click();
   await p.goto(URL + '#/m/dani'); await p.waitForSelector('.profile');
-  assert.equal(await p.locator('.bonus-btn').count(), 0, 'no points button for kids on personal page');
-  console.log('PASS 4  kid-side parent actions are hidden / ask for the code');
+  await p.locator('.bonus-btn').click(); await p.waitForSelector('.sheet input[type=password]');   // הכפתור קיים אבל מבקש קוד
+  assert.equal(await p.locator('.sheet .chip.avatar-chip').count(), 0, 'points dialog not reachable without the code');
+  await p.locator('.sheet').getByRole('button', { name: 'ביטול' }).click();
+  console.log('PASS 4  kid-side parent actions all ask for the code');
 
   // ========== 5. הפרדה: נקודות עבודות בית מול נקודות צחצוח ==========
   await p.goto(URL + '#/admin'); await p.locator('.gate input[type=password]').fill('4321'); await p.getByRole('button', { name: 'כניסה' }).click(); await p.waitForSelector('.tabs');

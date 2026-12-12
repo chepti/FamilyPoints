@@ -82,16 +82,29 @@
 
   /* ---------- מצב הורה ---------- */
   // מצב הורה סגור כברירת מחדל: תמיד צריך קוד. אם עוד לא הוגדר קוד, ההורים מגדירים אחד בכניסה הראשונה.
-  // הכניסה תקפה 5 דקות מהפעולה האחרונה (כל נגיעה מאריכה), ואפשר לנעול מיד מהכפתור שבכותרת.
-  const IDLE_MS = 5 * 60 * 1000;
-  let unlockedAt = Number(ss.get('familypoints.unlockedAt')) || 0;
-  try { ss.set('familypoints.unlocked', ''); } catch (e) { /* ignore */ } // מפתח ישן: היה נשאר פתוח כל הביקור
-  function isUnlocked() { return !!S.state.settings.pin && unlockedAt > 0 && Date.now() - unlockedAt < IDLE_MS; }
+  // המכשיר משותף עם הילדים, לכן הכניסה קצרה וקשוחה:
+  //  - נשמרת בזיכרון בלבד, אז רענון דף נועל;
+  //  - נועלת מיד כשעוזבים את אזור ההורים (או מצב עריכה של משימות);
+  //  - נועלת אחרי 2 דקות בלי פעילות *באזור ההורים* (נגיעות של ילדים בשאר המסכים לא מאריכות), ותקרה של 15 דקות;
+  //  - נועלת כשהמסך כבה או עוברים לאפליקציה אחרת ליותר מ-30 שניות;
+  //  - אפשר לנעול מיד מהכפתור שבכותרת.
+  const IDLE_MS = 2 * 60 * 1000;
+  const MAX_MS = 15 * 60 * 1000;
+  const HIDDEN_MS = 30 * 1000;
+  let unlockedAt = 0; // הפעולה האחרונה באזור ההורים
+  let enteredAt = 0;  // רגע הכניסה (לתקרה)
+  function isUnlocked() {
+    if (!S.state.settings.pin || !unlockedAt) return false;
+    const now = Date.now();
+    const idle = now - unlockedAt;
+    const total = now - enteredAt;
+    return idle >= 0 && idle < IDLE_MS && total >= 0 && total < MAX_MS; // שעון שחזר אחורה = נעול
+  }
   const canAdmin = () => isUnlocked();
-  function unlock() { unlockedAt = Date.now(); ss.set('familypoints.unlockedAt', String(unlockedAt)); }
+  function unlock() { unlockedAt = enteredAt = Date.now(); }
   function lock(msg) {
     const was = unlockedAt > 0;
-    unlockedAt = 0; ss.set('familypoints.unlockedAt', '');
+    unlockedAt = 0; enteredAt = 0;
     ui.edit = false;
     // סוגרים חלוניות פתוחות של הורים, כדי שלא יישארו על המסך אחרי הנעילה
     document.querySelectorAll('.overlay').forEach((o) => o.remove());
@@ -99,22 +112,43 @@
     if (was && msg) toast(msg);
     render();
   }
-  const touchParent = () => { if (isUnlocked()) { unlockedAt = Date.now(); ss.set('familypoints.unlockedAt', String(unlockedAt)); } };
+  // האם המסך הנוכחי הוא "שטח הורים": אזור ההורים, או עמוד המשימות במצב עריכה
+  const onParentRoute = () => {
+    const r = location.hash.replace(/^#\/?/, '');
+    return r.startsWith('admin') || (r.startsWith('tasks') && ui.edit);
+  };
+  // רק נגיעה בתוך שטח הורים (או בחלונית) מאריכה. נגיעה בכותרת, בניווט או במסכים אחרים לא
+  const touchParent = (e) => {
+    if (!isUnlocked()) return;
+    const t = e.target;
+    const inSheet = t && t.closest && t.closest('.overlay');
+    const main = t && t.closest && t.closest('main.view');
+    if (inSheet || (main && onParentRoute())) unlockedAt = Date.now();
+  };
   document.addEventListener('pointerdown', touchParent, true);
-  document.addEventListener('keydown', touchParent, true);
+  document.addEventListener('keydown', (e) => { if (isUnlocked() && (document.querySelector('.overlay') || onParentRoute())) unlockedAt = Date.now(); }, true);
+  window.addEventListener('hashchange', () => { if (isUnlocked() && !onParentRoute()) lock('מצב הורה ננעל'); });
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (hiddenAt && Date.now() - hiddenAt >= HIDDEN_MS && isUnlocked()) lock('מצב הורה ננעל');
+    hiddenAt = 0;
+  });
   let wasUnlocked = isUnlocked();
   setInterval(() => {
     const now = isUnlocked();
     if (wasUnlocked && !now) lock('מצב הורה ננעל (חוסר פעילות)');
     wasUnlocked = now;
   }, 5000);
+
   // שדה שם משתמש נסתר קבוע, כדי שהדפדפן לא יערבב את הקוד עם סיסמאות אחרות של chepti.com
   const hiddenUser = () => h('input', {
     type: 'text', name: 'username', autocomplete: 'username', value: 'familypoints', readonly: true, tabindex: '-1', style: { display: 'none' },
   });
 
-  function requireParent(then) {
-    if (canAdmin()) { then(); return; }
+  // fresh: תמיד מבקשים קוד ולא פותחים מצב הורה (לפעולה חד-פעמית מחוץ לשטח הורים)
+  function requireParent(then, opts = {}) {
+    if (!opts.fresh && canAdmin()) { then(); return; }
     if (!S.state.settings.pin) { openPinSetup(then); return; }
     const input = h('input', {
       type: 'password', inputmode: 'numeric', autocomplete: 'current-password', maxlength: '8',
@@ -123,7 +157,7 @@
     const sh = sheet('קוד הורים', h('form', {
       onsubmit: (e) => {
         e.preventDefault();
-        if (input.value === S.state.settings.pin) { unlock(); wasUnlocked = true; sh.close(); then(); }
+        if (input.value === S.state.settings.pin) { if (!opts.fresh) { unlock(); wasUnlocked = true; } sh.close(); then(); }
         else { toast('קוד שגוי'); input.value = ''; input.focus(); }
       },
     },
@@ -607,7 +641,8 @@
         h('div', { class: 'tile' }, h('b', null, fmt(S.pointsFor(m.id, 'month'))), h('span', null, 'החודש')),
         h('div', { class: 'tile' }, h('b', null, fmt(S.pointsFor(m.id, 'all'))), h('span', null, 'סה״כ'))),
       // רק להורה שהזין את הקוד בביקור הזה
-      ui.unlocked && h('button', { class: 'btn small bonus-btn', type: 'button', onclick: () => openBonus(m.id) }, icon('star', 16), 'נקודות עבודות בית'));
+      // תמיד מבקש קוד (גם אם הוזן הרגע), כי זה מסך שהילדים משתמשים בו
+      h('button', { class: 'btn small bonus-btn', type: 'button', onclick: () => requireParent(() => openBonus(m.id), { fresh: true }) }, icon('lock', 14), 'נקודות עבודות בית (הורים)'));
     // ההתקדמות בצחצוח (קריאה בלבד) לכל מי שנמצא בתוכנית הפרסים
     const brushCard = S.brushTracked(m) || S.reserved(m.id).total > 0 ? BrushParents.progress(m.id) : null;
 

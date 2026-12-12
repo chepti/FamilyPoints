@@ -72,6 +72,8 @@ const assert = require('assert');
   await task(q, 'הוצאת הזבל').getByRole('button', { name: 'סיימתי' }).count();       // כבר נעשתה אצל נועם
   await task(q, 'ניקוי חלונות').getByRole('button', { name: 'סיימתי' }).click();
   await tab(p, 'הורים').click();
+  await p.waitForSelector('.gate input[type=password]');                                  // יצאנו מאזור ההורים: ננעל
+  await p.locator('.gate input[type=password]').fill('4321'); await p.getByRole('button', { name: 'כניסה' }).click();
   await p.waitForFunction(() => document.body.innerText.includes('ניקוי חלונות'), null, { timeout: 25000 });
   await p.getByRole('button', { name: 'אשר', exact: true }).first().click();
   await q.waitForFunction(() => Store.state.completions.some((c) => c.title === 'ניקוי חלונות' && c.status === 'approved'), null, { timeout: 25000 });

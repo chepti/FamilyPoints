@@ -13,7 +13,7 @@ fresh
 php -S "localhost:$PORT" -t "$ROOT" >"$TMP/php.log" 2>&1 & PID=$!
 sleep 1
 export BASE="http://localhost:$PORT/"
-SUITES=("$@"); [ ${#SUITES[@]} -eq 0 ] && SUITES=(unit screens parent-mode flow)
+SUITES=("$@"); [ ${#SUITES[@]} -eq 0 ] && SUITES=(unit screens parent-mode lock flow)
 FAIL=0
 for s in "${SUITES[@]}"; do
   fresh   # תיקיית נתונים חדשה לכל סדרה, בלי למחוק כלום
